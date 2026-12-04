@@ -1,0 +1,173 @@
+[h1]Odido Klik&Klaar (Zyxel NR5307) security-analyse: gedeeld TR-069-wachtwoord in platte tekst, root zonder wachtwoord vanaf je LAN, en elk uur je Wi-Fi-apparaten naar Odido[/h1]
+
+[i]3,9 GB flashdump, 215 gedecompileerde binaries, 42.839 functies, vier firmwareversies en ruim 330 bevindingen later.[/i]
+
+[quote][b]TL;DR[/b]
+[list]
+[*]Elk Klik&Klaar-modem logt in bij Odido's beheerserver (TR-069/ACS) met [b]dezelfde gebruikersnaam en hetzelfde wachtwoord[/b]. Die staan [b]in platte tekst[/b] in de firmware. Het certificaat van de server wordt [b]niet gecontroleerd[/b], en de server mag [b]scripts als root[/b] laten uitvoeren.
+[*]Odido heeft het TR-069-interval van [b]1x per dag naar elk uur[/b] gezet, en vraagt bij elke sessie de Wi-Fi-gegevens op, inclusief de lijst met verbonden apparaten. Dat gebeurt via Axiros AXTRACT, een QoE-monitoringplatform.
+[*]Vanaf je eigen LAN is het modem [b]zonder wachtwoord[/b] over te nemen: firmware downloaden en installeren gaat via een open AT-dienst, en secure boot staat uit.
+[*]Het modem logt [b]elk DNS-verzoek[/b] van je hele huishouden naar flash. Een fabrieksreset wist dat niet. Mijn refurbished exemplaar had nog bijna een jaar aan logs van de vorige klant.
+[*]Alles is gemeld bij Zyxel PSIRT en bij Odido (CVD). Onderaan staat hoe je het met root zelf dichtzet.
+[/list][/quote]
+
+[hr]
+
+[h2]Wat ik heb gedaan[/h2]
+[list=1]
+[*][b]Root[/b] via de DDNS-methode uit het [url=https://gathering.tweakers.net/forum/list_messages/2334782]Tips & tricks-topic[/url] van @tikketak, met SSH-persistentie via zijn ZyEE-truc. Petje af, zonder dat topic was dit een stuk lastiger geweest.
+[*][b]Volledige eMMC-dump[/b]: 3,9 GB, 43 partities, A/B-slots, met SHA256-checksums.
+[*][b]Ghidra (headless)[/b] over alle Zyxel- en MediaTek-binaries en de kernelmodules: 215 bestanden, 42.839 functies, plus een index van alle [mono]system()[/mono]/[mono]popen()[/mono]/[mono]strcpy()[/mono]-sinks.
+[*][b]Firmware-diff[/b] van b7D0528, b9D0806, b11D0326 en b17D0430 (ontsleuteld met de publieke sleutel uit de firmware zelf; daarover verderop meer).
+[*][b]Live verificatie[/b] van alles wat veilig kon, op mijn eigen modem. Niets geflasht, elke wijziging gedocumenteerd en teruggedraaid, en Odido's infrastructuur is niet aangeraakt. De ACS-inloggegevens heb ik [b]niet[/b] gebruikt.
+[/list]
+
+Firmware: [mono]V1.00(ACJG.1)NR53_b17D0430[/mono], OpenWrt 21.02.7, kernel 5.4, MediaTek T830 met een Quectel RG620T-EU en Wi-Fi via een MT7990.
+
+[hr]
+
+[h2]Wat Odido hier fout doet[/h2]
+Een deel van de problemen zit in Zyxels code. Een flink deel is echter gewoon [b]configuratie die Odido zelf aanlevert[/b], in [mono]/etc/rom_convert[/mono] en in wat de ACS naar de modems pusht. Dat zijn de pijnlijkste punten.
+
+[h3]1. Eén TR-069-wachtwoord voor alle modems, in platte tekst[/h3]
+In [mono]/etc/rom_convert[/mono], Odido's eigen laag bovenop de Zyxel-defaults, staan de gebruikersnaam en het wachtwoord voor [mono]acs.indetel.net:7548[/mono]. Ze staan er [b]in platte tekst[/b] (15 + 15 tekens) en zijn [b]op elk modem gelijk[/b]. Ik heb via hashes, zonder de waarden te tonen, gecontroleerd dat mijn live config exact dezelfde gegevens gebruikt. Per modem verschilt alleen de [mono]rid=[/mono]-parameter in de ACS-URL, en daarin staat... het IMSI van je simkaart.
+
+Het wordt nog beter:
+[list]
+[*]Deze gegevens kwamen pas in [b]b11[/b] in de firmware. Ze zijn er dus in die versie actief aan toegevoegd.
+[*]Wie een firmware-image uitpakt, heeft ze. En die images staan gewoon online.
+[*]Het [b]gewone klant-admin-account[/b] kan via de web-API het volledige TR-069-object uitlezen, [b]inclusief dit wachtwoord en het connection-request-wachtwoord in platte tekst[/b]. Elke klant kan het dus opvragen. Zelfs supervisor-instellingen zijn te wijzigen: ik heb het inform-interval van 3600 naar 3601 gezet en weer terug.
+[*]Vraagt een server om Basic-auth, dan stuurt de TR-069-client de inloggegevens gewoon mee. Bij een redirect gaan ze ook naar een andere host, zelfs over [mono]http://[/mono].
+[/list]
+Per-device credentials of clientcertificaten zijn bij TR-069 al vijftien jaar gangbaar. Dit is het equivalent van één sleutel voor alle voordeuren van een wijk, met de sleutel onder de deurmat van elk huis.
+
+[h3]2. Geen certificaatcontrole, wél root-scripts[/h3]
+[list]
+[*][mono]X_ZYXEL_CheckCertificate[/mono] staat op [mono]false[/mono]. Het modem praat met elke server die zich als ACS voordoet.
+[*][mono]DownloadScriptTR69[/mono] staat op [mono]true[/mono]. Een Download van het type "X ZYXEL Script" wordt opgeslagen en [b]als root uitgevoerd[/b] via [mono]system()[/mono].
+[*]De ACS kan daarnaast de volledige config (met alle wachtwoorden) naar een willekeurige URL laten uploaden en de fabrieksinstellingen (ROM-D) overschrijven, zodat een aanpassing een fabrieksreset overleeft.
+[/list]
+Optel-som: wie zich één keer tussen een modem en Odido weet te plaatsen, of zich als ACS kan voordoen, heeft root op dat modem [b]en[/b] het gedeelde wachtwoord van alle andere.
+
+[h3]3. Elk uur een AXTRACT-monitoringsessie, inclusief je Wi-Fi-apparaten[/h3]
+Het modem bewaart de TR-069-logs van de laatste vijf dagen. Daarin zag ik het volgende:
+[list]
+[*]Standaard staat het inform-interval op 86400 s (1x per dag). De ACS heeft dat op [b]3600 s (elk uur)[/b] gezet, telkens om hh:47:20.
+[*]De [mono]ParameterKey[/mono] van die wijziging is [mono]AXTRACT PII[/mono]. AXTRACT is het QoE-monitoring- en analyticsplatform van Axiros, de ACS-leverancier (de sessiecookie heet [mono]AX_MONITOR_COOKIE[/mono]). "PII" staat hier vrijwel zeker voor [i]Periodic Inform Interval[/i]: precies de twee parameters die deze job zette ([mono]PeriodicInformInterval[/mono] en [mono]PeriodicInformTime[/mono]). [small](Dus niet voor personally identifiable information, hoe verleidelijk die grap ook is.)[/small]
+[*]In [b]elk[/b] van de 123 sessies in die vijf dagen deed de ACS precies één ding: een GetParameterValues van de WAN-status [b]en de Wi-Fi-configuratie en -statistieken, inclusief de verbonden apparaten[/b].
+[/list]
+Voor een QoE-platform is dat verklaarbaar: zonder Wi-Fi-statistieken per apparaat kun je de verbindingskwaliteit slecht beoordelen. Het gevolg is wel dat Odido [b]elk uur ziet welke apparaten er bij je thuis op de Wi-Fi zitten[/b], 24 keer per dag, terwijl de standaard 1x per dag is. Daar hoort transparantie bij. Ik heb Odido in de melding gevraagd [b]welke gegevens ze via TR-069 verzamelen, waarvoor, en hoe lang ze die bewaren[/b]. Antwoord: [b]{ANTWOORD ODIDO}[/b]
+
+[small]Voor de duidelijkheid: de DNS-log (punt 5) heb ik [b]niet[/b] naar Odido zien gaan. Die blijft op het modem staan. In de vijf dagen aan TR-069-logs vroeg de ACS geen logbestanden op.[/small]
+
+[h3]4. Refurbished = vorige klant inbegrepen[/h3]
+Mijn modem is vermoedelijk in februari 2026 opnieuw geflasht (refurbished) en daarna aan mij uitgeleverd. In [mono]/data/xlog[/mono] stond nog steeds het volgende van de vorige klant:
+[list]
+[*][mono]NVLOG/system.log[/mono]: elke verbinding met datum, tijd en het [b]toegekende publieke IP-adres[/b], vanaf april 2025.
+[*][mono]pwrmonitor.txt[/mono]: [b]elke 5 minuten[/b] spanning, stroom en vermogen. Een aardig beeld van wanneer iemand thuis is.
+[*]De AEE-crashdatabase met kopieën van het modem-NVRAM, ingepakt in een ZIP met een wachtwoord dat op [b]elk[/b] apparaat gelijk is.
+[/list]
+Een fabrieksreset (knop of GUI) wist [mono]xlog/[/mono] en [mono]xnvfile/[/mono] niet, en het refurbishment-proces dus ook niet. IP-adressen met tijdstempels zijn persoonsgegevens die Odido aan een klant kan koppelen. Dat is een AVG-probleem, geen bug.
+
+[h3]5. DNS-logging van je hele huishouden naar flash[/h3]
+dnsmasq start met [mono]-q[/mono], [b]hard-coded[/b] in [mono]/etc/init.d/dnsmasq.sh[/mono], dus niet in te stellen. Elk uur om :50 tart [mono]logbackup.sh[/mono] alle logs naar [mono]/xlog/log.*.tar.gz[/mono]: ongeveer vijf dagen aan DNS-verzoeken per apparaat, DHCP-leases met hostnames en MAC's, en Wi-Fi-associaties. Bij mij ging het om ruim 245.000 regels. Een fabrieksreset overleeft het allemaal.
+
+[hr]
+
+[h2]De firmware zelf (Zyxel)[/h2]
+Op hoofdlijnen, zonder exploitdetails:
+
+[table border=1 cellpadding=4]
+[tr][th]#[/th][th]Wat[/th][th]Vanaf waar[/th][th]Ernst[/th][/tr]
+[tr][td]A[/td][td][mono]atcid[/mono] (root) luistert op [mono]0.0.0.0:17171[/mono] en accepteert ruwe AT-commando's [b]zonder authenticatie[/b]. Naast modembesturing kun je er ook de router een [b]willekeurige firmware laten downloaden en sysupgrade laten starten[/b]. Die route slaat Zyxels handtekeningcontrole over: een zelfgemaakt, niet-ondertekend archief kwam in [mono]sysupgrade -T[/mono] door alle checks. Daarnaast geeft één AT-commando een overflow met [b]volledige controle over de PC[/b] ([mono]0x4141…[/mono]).[/td][td]LAN en hoofd-Wi-Fi. [green]Niet[/green] vanaf gast-Wi-Fi of WAN.[/td][td][red]Kritiek[/red][/td][/tr]
+[tr][td]B[/td][td]Secure boot staat [b]uit in de eFuses[/b]. lk verifieert nog wel, maar de preloader wordt door niets gecontroleerd. Downgraden naar oudere officiële firmware wordt waarschijnlijk geaccepteerd.[/td][td]combineert met A[/td][td][red]Hoog[/red][/td][/tr]
+[tr][td]C[/td][td]De web-API heeft een generieke catch-all handler ([mono]?oid=RDM_OID_*[/mono]) die de privilege-scheiding omzeilt. Daarnaast zijn er meerdere routes van admin naar root (static routes, IPv6-adressen, ZyEE). Verborgen menu's zijn alleen in de GUI verborgen.[/td][td]admin-account[/td][td][red]Hoog[/red][/td][/tr]
+[tr][td]D[/td][td]De zcfg-sockets zijn [mono]0777[/mono] en zcmd controleert de caller niet. Ik heb geverifieerd dat ook [mono]nobody[/mono] de config kan lezen en schrijven.[/td][td]lokaal[/td][td]Hoog[/td][/tr]
+[tr][td]E[/td][td]Zonder login: de webserver crasht, IMEI en cel-info zijn op te vragen, het serienummer staat in UPnP [mono]description.xml[/mono], UPnP is vatbaar voor CallStranger, en uploads worden vóór de auth-check al naar [mono]/tmp[/mono] geschreven.[/td][td]LAN[/td][td]Middel[/td][/tr]
+[tr][td]F[/td][td][mono]mt_wifi.ko[/mono]: een heap overflow in de parsing van Multi-Link-elementen in beacons (pre-auth, zero-click, ook al draait de AP in Wi-Fi 6-modus), plus een stack write bij 802.11k neighbor requests. Statisch waarschijnlijk bereikbaar; over the air nog niet getest.[/td][td]radiobereik[/td][td]Mogelijk hoog[/td][/tr]
+[tr][td]G[/td][td]Geheimen per apparaat (config-wachtwoorden, de Zyxel Cloud-privésleutel in de MRD) zijn versleuteld met een [b]statische sleutel die in elke firmware hetzelfde is[/b]. De firmware-images zelf zijn "versleuteld" met een passphrase die je terugkrijgt met de [b]publieke[/b] sleutel die in de firmware zit.[/td][td]-[/td][td]Middel[/td][/tr]
+[/table]
+
+[b]Nog meer voor de liefhebber:[/b]
+[spoiler]
+[list]
+[*]TR-069-parsers: heap overflows in de Digest-auth-afhandeling en een stack overflow zonder canary bij [mono]*.Interface[/mono]-waarden. Allemaal bereikbaar voor een nep-ACS (zie punt 2).
+[*]mapfilter netlink (protocol 26) zonder capability check, en hw_nat rekent bij DS-Lite met een offset van 0x320 in plaats van 40.
+[*]EasyMesh (staat uit): de controller geeft Wi-Fi- en backhaul-credentials aan elke LAN-host die een WPS M1 stuurt, en er zitten meerdere overflows in mapd en p1905_managerd.
+[*]wapp: geen IAPP-code, dus CVE-2024-20017 zit er niet in. Wel een nieuwe [mono]system("sed ... '<SSID/PSK>' ...")[/mono]-sink in het WPS-backhaul-pad.
+[*]De seriële console gebruikt een root-hash uit [mono]/etc/shadow[/mono] die op alle units gelijk is, en [mono]/etc/map/wts_bss_info_config[/mono] (met je Wi-Fi-wachtwoord) is world-readable.
+[*]Na een geslaagde boot kopieert [mono]S99zmtk_boot_done[/mono] de actieve slot over de andere heen. A/B als fallback stelt dus weinig voor.
+[*]Versiegeschiedenis: de kernbugs (catch-all handler, AT-poort, scriptdownload, 0777-sockets) zitten in alle vier versies. b11 voegde [mono]denyHandlerMedium[/mono] toe maar liet de catch-all open. b17 voegde nog meer AT-handlers zonder authenticatie toe.
+[/list]
+[/spoiler]
+
+[h3]Wat wél goed is[/h3]
+[list]
+[*]Vanaf internet is het modem niet bereikbaar, maar dat hangt aan één regel: je krijgt een [b]publiek[/b] IPv4-adres (geen CGNAT), en alleen de laatste [mono]INPUT ... -j DROP[/mono] houdt alles tegen. Bij mij waren dat ruim 3.000 ongevraagde pakketten sinds de laatste boot. Er is (nog) geen IPv6, maar alle services luisteren op [mono]::[/mono], dus als Odido IPv6 aanzet, moet dit opnieuw bekeken worden.
+[*]Gast-Wi-Fi wordt door [mono]INPUT_GUESTAP[/mono] netjes van de AT-poort afgeschermd.
+[*]mnld (GNSS) en de AFC-client controleren hun TLS-certificaten correct.
+[*]Lage banden: B8/B20/B28/n28 verdwenen in b9 uit de bandlijst, maar de module ondersteunt ze. Ze zijn aan te zetten via [mono]X_ZYXEL_PreferredBands[/mono]. Bij mij, met zicht op een n78-sector, leverde het niets op. 5G SA staat de module toe, maar het netwerk biedt het niet aan.
+[/list]
+
+[hr]
+
+[h2]Zelf dichtzetten (met root)[/h2]
+Dit gaat uit van root met de methode van @tikketak uit zijn [url=https://gathering.tweakers.net/forum/list_messages/2334782]Tips & tricks-topic[/url], inclusief zijn ZyEE-hook die bij elke boot [mono]/xdata/startup.sh[/mono] draait. [mono]/etc[/mono] wordt bij elke boot opnieuw uit de ROM opgebouwd, dus alles wat persistent moet zijn, gaat via dat script. [b]Maak eerst een backup[/b] en noteer elke originele waarde.
+
+[b]1. AT-poort alleen nog lokaal[/b]
+[code]
+iptables -I INPUT -p tcp --dport 17171 ! -i lo -j DROP
+ip6tables -I INPUT -p tcp --dport 17171 ! -i lo -j DROP
+[/code]
+Zet beide regels in [mono]/xdata/startup.sh[/mono]. Undo: dezelfde regel met [mono]-D[/mono] in plaats van [mono]-I[/mono]. [small](Lokaal gebruik van de poort blijft zo werken. De regel zelf heb ik nog niet langdurig getest.)[/small]
+
+[b]2. TR-069 en de beheer-APN uit[/b]
+[code]
+ztr69cli set Device.ManagementServer.EnableCWMP=0 Device.Cellular.AccessPoint.2.Enable=0
+[/code]
+Dit sluit punt 1, 2 en 3 in één keer: geen ACS meer, geen root-scripts en geen uurlijkse AXTRACT-sessies. Het nadeel is dat Odido je modem niet meer op afstand kan beheren. Bel je de helpdesk, zet het dan eerst terug ([mono]=1[/mono] voor beide).
+
+[b]3. DNS-logging en uurlijkse flash-archivering uit[/b]
+Maak [mono]/xdata/privacy.sh[/mono] aan en roep het aan vanuit [mono]/xdata/startup.sh[/mono]:
+[code]
+#!/bin/sh
+[ -f /xdata/privacy.disable ] && exit 0
+n=0; while ! pgrep dnsmasq >/dev/null && [ $n -lt 60 ]; do sleep 5; n=$((n+1)); done
+if grep -q ' -q --conf-file' /etc/init.d/dnsmasq.sh; then
+  sed -i 's/ -q --conf-file/ --conf-file/' /etc/init.d/dnsmasq.sh
+  /etc/init.d/dnsmasq.sh restart
+fi
+rm -f /etc/crontab.x/logbackup
+sed -i '/logbackup\.sh/d' /etc/crontab
+echo root >> /var/spool/cron/crontabs/cron.update
+[/code]
+Let op: het fragment in [mono]/etc/crontab.x/[/mono] moet ook weg, anders bouwt zcfg de crontab opnieuw op bij een FOTA-instellingswijziging. Undo: [mono]touch /xdata/privacy.disable[/mono] en rebooten.
+
+[b]4. Oude logs wissen (ook die van je voorganger)[/b]
+[code]
+cd /xlog || exit 1
+zap() { s=$(wc -c < "$1"); dd if=/dev/zero of="$1" bs=4096 count=$(( (s+4095)/4096 )) conv=notrunc 2>/dev/null; }
+for f in log.*.tar.gz; do [ -f "$f" ] && zap "$f" && rm -f "$f"; done
+for f in NVLOG/system.log pwrmonitor.txt system.log; do [ -f "$f" ] && zap "$f" && : > "$f"; done
+sync
+[/code]
+Dit doe je pas [b]na[/b] stap 3, anders schrijft de volgende :50-run meteen een nieuw archief. Nullen voor het wissen is best effort op eMMC. Dit is niet terug te draaien.
+
+[b]5. UPnP uit[/b]
+[code]
+ztr69cli set Device.UPnP.Device.Enable=0
+[/code]
+[small]Op cellulaire WAN weigert zupnp AddPortMapping al, maar de SSDP/SUBSCRIBE-kant (CallStranger, het serienummer) staat gewoon open.[/small]
+
+[hr]
+
+[h2]Melding en status[/h2]
+Gemeld bij [b]Zyxel PSIRT[/b] (Engels, 33 punten) en bij [b]Odido[/b] via hun CVD-procedure (Nederlands, 11 punten). Dat gebeurde op [b]{DATUM MELDING}[/b]. Ik heb {AANTAL} dagen gewacht met dit bericht.
+
+[b]Status:[/b] {REACTIE ZYXEL / ODIDO, FIX, FIRMWAREVERSIE}
+
+Na het datalek van februari had ik gehoopt dat "security" bij Odido iets verder ging dan een mailtje. Eén gedeeld TR-069-wachtwoord in platte tekst, geen certificaatcontrole, root-scripts aan, en refurbished modems met de logs van de vorige klant erop: dat zijn geen exotische zero-days. Het zijn [b]keuzes[/b], en je lost ze op met een configwijziging.
+
+Vragen hieronder hoor ik graag. Exploitdetails deel ik niet.
+
+[small]Geen modems permanent beschadigd tijdens dit onderzoek. Alleen mijn weekend.[/small]

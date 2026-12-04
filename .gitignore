@@ -1,0 +1,21 @@
+# Never commit these: vendor firmware, dumps, private data, keys
+*.bin
+*.img
+*.tar
+*.tar.gz
+*.tgz
+*.squashfs
+*.zip
+*.pem
+*.key
+*_ed25519*
+*.core
+*.dbg
+flash_dump*/
+firmware_fs/
+firmware_images/
+decompiled/
+artifacts/
+r2_data/
+*.jpg
+*.png
